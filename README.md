@@ -5,16 +5,40 @@
 [![CI/CD](https://github.com/filipi86/drogonsec/actions/workflows/ci.yml/badge.svg)](https://github.com/filipi86/drogonsec/actions)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![OWASP Top 10 2025](https://img.shields.io/badge/OWASP-Top%2010%3A2025-orange.svg)](https://owasp.org/Top10/2025/)
-[![Go 1.25+](https://img.shields.io/badge/Go-1.25+-00ADD8.svg)](https://golang.org)
+[![Go 1.26.6+](https://img.shields.io/badge/Go-1.26.6+-00ADD8.svg)](https://golang.org)
 [![GitHub Release](https://img.shields.io/github/v/release/filipi86/drogonsec)](https://github.com/filipi86/drogonsec/releases)
 [![GitHub Issues](https://img.shields.io/github/issues/filipi86/drogonsec)](https://github.com/filipi86/drogonsec/issues)
 
 </div>
 
-<img width="1099" height="398" alt="image" src="https://github.com/user-attachments/assets/d6b8efb1-7fe4-4c25-9f20-1a430d4a769c" />
+<img alt="The DrogonSec banner: the ASCII logo, the engines it runs — SAST, SCA, leaks, git-history and IaC — and the version of the build" src="docs/assets/banner.gif" />
 
 
 > An open-source, comprehensive security scanner combining SAST, SCA, and secret detection aligned with OWASP Top 10:2025 — created for intelligent remediation.
+
+---
+
+## What's New in v0.4.0
+
+**Full-depth SCA.** The dependency engine now reads the tree that actually
+ships — every transitive package, at the version installed — for all eight
+supported ecosystems, instead of the handful a manifest declares.
+
+- **Every ecosystem in full:** lockfiles and installed trees for npm, Yarn,
+  Python, PHP, Rust (new) and Ruby; the package manager's own cache for Go and
+  Dart; and **Maven resolved offline** by Maven's own rules, matching
+  `mvn dependency:tree` artifact for artifact. `gradle.lockfile` is read too.
+- **Dependency paths:** every SCA finding says how the package got there —
+  `Required : via com.example:core` — so the fix lands on the dependency a
+  developer can actually change.
+- **SBOM dependency graph:** the CycloneDX export carries every edge, for Grype,
+  Trivy and Dependency-Track.
+- **Stable fingerprints:** every finding keeps its identity across scans and
+  code moves, in JSON and as SARIF `partialFingerprints`.
+- **Fixed:** Maven dependencies were never matched against an advisory, and
+  manifest version ranges no longer produce false positives.
+
+Full details in the [CHANGELOG](CHANGELOG.md#040---2026-09-28).
 
 ---
 
@@ -29,7 +53,7 @@
 | Engine | Description |
 |--------|-------------|
 | **SAST** | Static Application Security Testing for 20+ languages |
-| **SCA**  | Software Composition Analysis — scan dependencies for CVEs |
+| **SCA**  | Software Composition Analysis — the full transitive tree, not just what you declared |
 | **Leaks** | Secret detection — 50+ patterns (AWS, GCP, GitHub, JWT, SSH keys...) |
 | **IaC**  | Infrastructure as Code misconfigurations (Terraform, Kubernetes) |
 | **AI**   | AI-powered remediation — Ollama (local/free) or cloud providers |
@@ -43,13 +67,67 @@
 ### Supported Languages
 `Python` `Java` `JavaScript` `TypeScript` `Go` `Kotlin` `C#` `PHP` `Ruby` `Swift` `Dart` `Elixir` `Erlang` `Shell` `C/C++` `HTML` `Terraform` `Kubernetes` `Nginx`
 
+### Dependency Coverage
+
+A manifest names a handful of packages, at version *ranges*. A lockfile names
+every package that will actually be installed, at the version it will be
+installed at — and that second group is nearly all the code you ship, and where
+nearly all the advisories are. So the column that matters is **depth**:
+
+| Ecosystem | Read from | Depth |
+|---|---|---|
+| **Node.js** | `package-lock.json`, `yarn.lock`, `node_modules/`, `package.json` | Full tree |
+| **Python** | `poetry.lock`, `uv.lock`, `Pipfile.lock`, `.venv/`, `pyproject.toml`, `requirements.txt` | Full tree |
+| **PHP** | `composer.lock`, `vendor/composer/installed.json`, `composer.json` | Full tree |
+| **Rust** | `Cargo.lock`, `Cargo.toml` | Full tree |
+| **Ruby** | `Gemfile.lock` | Full tree |
+| **Go** | `go.mod`, routes from the module cache | Full set |
+| **Java** | `pom.xml` resolved offline against `~/.m2`, `gradle.lockfile` | Full tree |
+| **Dart** | `pubspec.lock`, `pubspec.yaml` | Full tree |
+
+For npm, Python and PHP the engine falls back through three sources — the
+lockfile, then the installed tree on disk (`node_modules/`, a virtualenv,
+`vendor/`), then the manifest. A repository that does not commit a lockfile is
+still scanned in full after an install.
+
+For Go, Dart and Java the edges come from the package manager's own cache — the
+module cache, the pub cache, the Maven local repository — which already holds
+every dependency's manifest once the project has been built. Maven, which has no
+lockfile, is resolved offline by Maven's own rules (parent POMs, imported BOMs,
+nearest-wins, dependency management, exclusions) and matches
+`mvn dependency:tree` artifact for artifact.
+
+Every finding carries whether the package is **direct** and, where the source
+records it, the route that introduced it:
+
+```
+#8 [CRITICAL] guzzlehttp/psr7 1.9.1
+  CVE      : CVE-2026-49214  CVSS: 9.0
+  Required : via guzzlehttp/guzzle
+  Fixed in : 2.10.2
+```
+
+**A range is not a version.** A dependency read from a manifest is checked
+against advisories only when the requirement names a single release.
+`lodash: "4.17.15"` is checked; `lodash: "^4.17.15"` is not — it installs
+4.17.21, and reporting the advisories for 4.17.15 would name a version you never
+installed. Those packages still appear in the inventory and the SBOM, and the
+scan says how many it had to skip. Committing a lockfile is the fix, and it buys
+the transitive tree at the same time.
+
+**No network.** Resolving a range against a registry would answer a different
+question — what would install *today* — and would put a scan that runs
+air-gapped on the far side of the internet.
+
+Full detail in [docs/modules.md](docs/modules.md#sca-engine--software-composition-analysis).
+
 ---
 
 ## Quick Start
 
 ### Installation
 
-**Go Install (requires Go 1.25+):**
+**Go Install (requires Go 1.26.6+):**
 ```bash
 go install github.com/filipi86/drogonsec/cmd/drogonsec@latest
 ```
@@ -122,7 +200,7 @@ Drogonsec Security Scanner
 ### JSON
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.4.0",
   "stats": { "total_findings": 5, "critical": 1, "high": 3 },
   "sast_findings": [ ... ],
   "sca_findings": [ ... ],
@@ -152,10 +230,12 @@ like Grype, Trivy, and Dependency-Track.
 drogonsec scan . --format cyclonedx --output sbom.json
 ```
 
-> **Note:** the SBOM is a flat component inventory with Package URLs (purls). It
-> does not yet express the transitive dependency graph, because the SCA engine
-> resolves manifests rather than full lockfiles. Transitive resolution and SPDX
-> output are planned for a later release.
+> **Note:** where a lockfile or an installed tree is available, the SBOM covers
+> the full transitive set and carries the CycloneDX `dependencies` graph — every
+> edge, so a consumer can work out for itself which component pulled in a
+> vulnerable one. An ecosystem read from a manifest alone contributes its
+> declared components without edges, because a manifest records none. SPDX
+> output is planned for a later release.
 
 ---
 

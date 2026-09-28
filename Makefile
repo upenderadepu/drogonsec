@@ -2,16 +2,23 @@
 # https://github.com/filipi86/drogonsec
 
 BINARY_NAME    := drogonsec
-VERSION        := 0.1.0
+# Derived from the last tag so there is no version literal to bump by hand.
+# Override explicitly when the tag is not reachable, e.g. a shallow CI clone:
+#   make release VERSION=1.2.3
+VERSION        ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo "dev")
 BUILD_TIME     := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 GIT_COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-LDFLAGS        := -ldflags "-X main.Version=$(VERSION) -X main.BuildTime=$(BUILD_TIME) -X main.GitCommit=$(GIT_COMMIT) $(EXTRA_LDFLAGS)"
+VERSION_PKG    := github.com/filipi86/drogonsec/internal/version
+LDFLAGS        := -ldflags "-X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).BuildTime=$(BUILD_TIME) -X $(VERSION_PKG).GitCommit=$(GIT_COMMIT) $(EXTRA_LDFLAGS)"
 GO             := go
 GOFLAGS        :=
 BUILD_DIR      := ./bin
 MAIN           := ./cmd/drogonsec/main.go
+DOCKER_IMAGE   := drogonsec-scanner
+DOCKER_PLATFORMS := linux/amd64,linux/arm64
+DOCKER_OUTPUT  := type=oci,dest=$(BUILD_DIR)/$(BINARY_NAME)-docker-$(VERSION).tar
 
-.PHONY: all build clean test lint install release help
+.PHONY: all build clean test lint install release help demo
 
 ##@ General
 help: ## Display this help
@@ -26,9 +33,10 @@ build: ## Build for current OS/arch
 	$(GO) build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) $(MAIN)
 	@echo "✓ Built: $(BUILD_DIR)/$(BINARY_NAME)"
 
-build-linux: ## Build for Linux amd64
+build-linux: ## Build for Linux (amd64 + arm64)
 	GOOS=linux GOARCH=amd64 $(GO) build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(MAIN)
-	@echo "✓ Built: $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64"
+	GOOS=linux GOARCH=arm64 $(GO) build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64 $(MAIN)
+	@echo "✓ Built Linux binaries"
 
 build-darwin: ## Build for macOS (Intel + Apple Silicon)
 	GOOS=darwin GOARCH=amd64 $(GO) build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 $(MAIN)
@@ -50,6 +58,16 @@ install: build ## Install drogonsec to /usr/local/bin
 
 run: build ## Build and run a scan on current directory
 	./$(BUILD_DIR)/$(BINARY_NAME) scan .
+
+demo: build ## Regenerate the README banner (docs/assets/banner.gif) with vhs
+	@command -v vhs >/dev/null 2>&1 || { \
+		echo "vhs not found. Install it with: brew install vhs"; \
+		echo "See https://github.com/charmbracelet/vhs"; \
+		exit 1; \
+	}
+	@echo "Recording docs/assets/banner.gif at $(VERSION)..."
+	@vhs docs/assets/banner.tape
+	@echo "✓ Recorded: docs/assets/banner.gif"
 
 ##@ Testing
 test: ## Run all tests
@@ -99,12 +117,17 @@ scan-sarif: build ## Scan and generate SARIF report (for GitHub)
 	@echo "✓ SARIF: drogonsec.sarif"
 
 ##@ Docker
-docker-build: ## Build Docker image
-	docker build -t drogonsec-scanner:$(VERSION) .
+docker-build: ## Build Docker image for linux/amd64 and linux/arm64
+	@mkdir -p $(BUILD_DIR)
+	docker buildx build --platform $(DOCKER_PLATFORMS) -t $(DOCKER_IMAGE):$(VERSION) --output $(DOCKER_OUTPUT) .
 	@echo "✓ Docker image built"
 
+docker-push: ## Build and push multi-arch Docker image (set DOCKER_IMAGE)
+	docker buildx build --platform $(DOCKER_PLATFORMS) -t $(DOCKER_IMAGE):$(VERSION) --push .
+	@echo "✓ Docker image pushed"
+
 docker-run: ## Run DrogonSec in Docker
-	docker run --rm -v $(PWD):/scan drogonsec-scanner:$(VERSION) scan /scan
+	docker run --rm -v $(PWD):/scan $(DOCKER_IMAGE):$(VERSION) scan /scan
 
 ##@ Cleanup
 clean: ## Remove build artifacts

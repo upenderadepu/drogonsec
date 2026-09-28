@@ -74,20 +74,215 @@ fix: "Use parameterized queries: cursor.execute('SELECT * FROM users WHERE id = 
 
 ## SCA Engine — Software Composition Analysis
 
-The SCA engine scans your project's dependency manifest files for known CVEs, outdated packages, and supply chain risks. It maps directly to **A03:2025 — Software Supply Chain Failures**, one of the two new categories in OWASP Top 10:2025.
+The SCA engine works out which third-party packages your project actually
+installs, and checks each one against known advisories. It maps directly to
+**A03:2025 — Software Supply Chain Failures**, one of the two new categories in
+OWASP Top 10:2025.
 
-### Supported Manifest Files
+"Actually installs" is the whole job. A manifest names a handful of packages at
+version *ranges*; a lockfile names every package that will be installed, at the
+version it will be installed at. The second group is nearly all the code that
+ships and holds nearly all the advisories, so the engine reads lockfiles and
+installed trees wherever they exist and falls back to the manifest only when
+they do not.
 
-| Ecosystem | Files |
-|---|---|
-| **Node.js** | `package.json`, `package-lock.json`, `yarn.lock` |
-| **Python** | `requirements.txt`, `Pipfile`, `Pipfile.lock`, `pyproject.toml` |
-| **Go** | `go.mod`, `go.sum` |
-| **Java** | `pom.xml`, `build.gradle`, `build.gradle.kts` |
-| **Ruby** | `Gemfile`, `Gemfile.lock` |
-| **PHP** | `composer.json`, `composer.lock` |
-| **Rust** | `Cargo.toml`, `Cargo.lock` |
-| **.NET** | `*.csproj`, `packages.config` |
+### Where dependencies are read from
+
+| Ecosystem | Files | Depth |
+|---|---|---|
+| **Node.js** | `package-lock.json`, `yarn.lock`, `node_modules/`, `package.json` | Full tree |
+| **Python** | `poetry.lock`, `uv.lock`, `Pipfile.lock`, `.venv/`, `pyproject.toml`, `requirements.txt`, `requirements-dev.txt` | Full tree |
+| **Go** | `go.mod` (Go 1.17+), routes from the module cache | Full set |
+| **Java** | `pom.xml` resolved against `~/.m2/repository`, `gradle.lockfile` | Full tree |
+| **Ruby** | `Gemfile.lock` | Full tree |
+| **PHP** | `composer.lock`, `vendor/composer/installed.json`, `composer.json` | Full tree |
+| **Rust** | `Cargo.lock`, `Cargo.toml` | Full tree |
+| **Dart** | `pubspec.lock`, `pubspec.yaml`, `pubspec.yml` | Full tree |
+
+**Depth is the column that matters.** A manifest states what a project asked
+for: a handful of names, at version *ranges*. A lockfile states what was
+actually installed: an exact version for every package in the tree, including
+the ones nobody named. Vulnerabilities overwhelmingly live in that second
+group, so an ecosystem marked "declared only" is reporting on a fraction of the
+code that ships.
+
+### A range is not a version
+
+A dependency read from a manifest is matched against advisories **only when the
+requirement names a single release**. `lodash: "4.17.15"` is answerable;
+`lodash: "^4.17.15"` is not, and is reported as inventory without a finding.
+
+The reason is that the two are not close. `^4.17.15` installs 4.17.21, and
+matching the number left after the caret is stripped reports advisories that no
+longer apply to the code that ships — with a version number beside them the
+project may never have installed. The scan says how many packages this affects
+rather than passing over them in silence:
+
+```
+Found 41 dependencies across 3 manifest files
+12 declared at version ranges, not checked against advisories — commit a lockfile to cover them
+```
+
+Resolving a range would take a registry and a network call, which is the one
+thing the SCA engine does not do. Committing a lockfile is the fix, and it is
+also the better answer: it covers the transitive tree at the same time.
+
+What counts as a pin is the ecosystem's own rule. `1.2.3` names one release in
+npm, Composer, pip and pub — but **in Cargo it is shorthand for `^1.2.3`**, so
+there only `=1.2.3` pins. pip's pin is `==`, and a second specifier undoes it:
+`torch==2.0.*,!=2.0.1` is a span. Lockfile entries are resolved by definition
+and are always matched.
+
+Where both exist for the same project, the lockfile wins and the manifest is
+ignored — otherwise every declared dependency would be counted twice, the
+second time at a range that matches no advisory. A project carrying both npm
+and yarn lockfiles, as happens when a migration leaves the old one behind, is
+read from `package-lock.json`.
+
+`yarn.lock` is understood in both of its formats: the bespoke text of Yarn 1 and
+the YAML of Yarn 2 and later. Neither records which packages the project itself
+declared, so the sibling `package.json` supplies that; without one every package
+is still reported and only the direct/transitive split is lost.
+
+For npm, PHP and Python the engine falls back through three sources, in this order:
+
+1. **A lockfile** — `package-lock.json`, then `yarn.lock`; `composer.lock` for
+   PHP; `poetry.lock`, `uv.lock` or `Pipfile.lock` for Python. What *will* be
+   installed, reproducibly.
+2. **The installed tree on disk** — what *is* installed. Read only when no
+   lockfile covers the project, which makes a repository that does not commit
+   one scannable in full: a CI job that runs `npm ci` or `composer install`
+   before the scan, or any working copy after an install. For npm that means
+   `node_modules/`, where each package carries its own manifest and the
+   directory layout is the resolution; for PHP it means
+   `vendor/composer/installed.json`, in which Composer records the whole
+   resolved graph in one file, in either the Composer 1 or the Composer 2 shape;
+   for Python it means the project's virtualenv.
+3. **The manifest** — `package.json`, `composer.json`, `pyproject.toml` or
+   `requirements.txt`, the declared dependencies at ranges. The last resort,
+   and the only one that leaves the transitive tree unseen.
+
+None of the three touches the network. Resolving ranges against a registry would
+answer a different question — what would be installed today — and would put a
+scan that currently runs air-gapped on the far side of the internet.
+
+Composer resolves one version of a package for the whole project, so a
+`composer.lock` gives the full tree with no ambiguity to resolve. What it does
+not record is which packages the project itself asked for; the sibling
+`composer.json` supplies that, and without one every package is still reported
+and only the direct/transitive split is lost. Platform requirements — `php`,
+`ext-json`, `composer-runtime-api` — are not packages and are never reported.
+
+Rust has the two ends and no middle: `Cargo.lock`, then `Cargo.toml`. There is
+no installed-tree tier because Cargo keeps no equivalent record of one.
+`Cargo.lock` is the only lockfile that names the root project itself — a
+workspace member or path dependency is written with no `source`, because it was
+never fetched — so the direct dependencies are read from the lockfile alone.
+Two versions of one crate in the same tree are normal in Rust and are reported
+separately, each with its own route: `time 0.1.45` pulled in by `chrono` is a
+different finding from a declared `time 0.3.9`.
+
+Python installs one version of a distribution per environment, so `poetry.lock`
+gives the full tree by name alone. The catch is that a name is written several
+ways — jinja2 requires `MarkupSafe`, and the package satisfying it is locked as
+`markupsafe` — so edges are matched in the normal form PEP 503 defines: lower
+case, with every run of `-`, `_` and `.` collapsed to a single `-`. The direct
+set comes from the sibling `pyproject.toml`, read in both layouts a modern
+project can use: the standard `[project]` table and Poetry's own
+`[tool.poetry.dependencies]` with its per-group tables. Development groups
+count — they are installed by a plain `poetry install`.
+
+Python's three lockfiles are read, and they do not all say the same amount.
+`poetry.lock` and `uv.lock` record the dependency edges, so a finding comes with
+the route that introduced it. **`Pipfile.lock` records none** — it is a flat map
+of name to resolved version — so that tier buys the transitive set at exact
+versions, which is what decides whether an advisory matches, and reports
+transitive findings with no route rather than inventing one. Where the direct
+set comes from also differs: `uv.lock` names the project itself, the way
+`Cargo.lock` does, while `poetry.lock` needs `pyproject.toml` and
+`Pipfile.lock` needs the `Pipfile`.
+
+Python's installed tier is the virtualenv: `.venv/` or `venv/`, where every
+installed distribution carries a `*.dist-info/METADATA` naming itself, its
+version and its `Requires-Dist`. Together those are the whole graph, so this
+tier gives routes where `Pipfile.lock` cannot. A requirement gated behind an
+extra — `argon2-cffi ; extra == 'argon2'` — is not an edge, because it is not
+installed unless the extra was asked for. What the virtualenv brought in itself,
+`pip` and `setuptools`, is reported with no route: installed code that can carry
+advisories, reachable from nothing the project declared. Only a project-local
+virtualenv is read; a shared or system environment answers a different question.
+
+Go, Dart and Java record the resolved set in one place and the edges in
+another: the edges live in each dependency's own manifest, which the package
+manager has already downloaded into its cache by the time the project builds.
+The engine reads those caches where they exist, and only ever the entry for the
+exact version selected — an immutable file, checked against the project's
+checksums by the package manager itself — so reading one is reading the inputs
+the resolution was made from, not one machine's passing state. Without the
+cache every package is still reported and the direct ones are still marked;
+only the routes are lost.
+
+**Go.** A `go.mod` declaring `go 1.17` or later lists every module that
+provides a package to the build, each at the version minimal version selection
+chose, with `// indirect` marking the ones the project does not import itself
+— the full set, in the file. The edges come from the module cache
+(`$GOMODCACHE`, else `$GOPATH/pkg/mod`, else `~/go/pkg/mod`), where the
+toolchain keeps every module's `go.mod` as `cache/download/<module>/@v/<version>.mod`.
+A module the cache mentions but `go.mod` does not is left out, because graph
+pruning left it out of the build. `replace` directives are applied: a
+replacement by another module is scanned as that module, and a replacement by a
+directory is the project's own code. A `go.mod` older than 1.17 lists only what
+it happens to record; `go mod tidy -go=1.17` brings it up to date. `go.sum` is
+not read — it holds checksums for more versions than are selected.
+
+**Dart.** `pubspec.lock` holds every package in the solve at its selected
+version and, unlike most lockfiles, says which ones the project declared
+(`direct main`, `direct dev`). The edges come from each package's `pubspec.yaml`,
+found through `.dart_tool/package_config.json`, else in the pub cache
+(`$PUB_CACHE`, else `~/.pub-cache`). Only hosted packages are reported: `sdk`
+packages are Flutter itself, `git` ones are pinned to a commit rather than a
+release, and `path` ones are the project's own code — though what a path
+package requires, the project requires.
+
+**Java — Maven.** Maven has no lockfile. What it resolves is decided by the
+project's POM together with the POM of every artifact reached from it, and
+Maven keeps all of those in the local repository once it has resolved the
+project — after any build, test run or `mvn dependency:resolve`. The engine
+performs that resolution offline, by Maven's rules, and was checked artifact
+for artifact against `mvn dependency:tree`, including a Spring Boot application
+and a Hadoop one:
+
+- parents are inherited — properties, dependencies and managed versions, the
+  child winning — before anything is interpolated;
+- BOMs imported into `<dependencyManagement>` add the versions the POM does not
+  already manage;
+- the nearest declaration of an artifact wins, the first one at equal depth;
+- the root project's `<dependencyManagement>` overrides the version of every
+  transitive dependency, which is how a Maven project patches a library it
+  never named;
+- test, provided and optional dependencies of a dependency are not transitive,
+  exclusions apply to the whole subtree, relocations are followed, and a
+  version range is answered from the versions in the local repository.
+
+Modules of a multi-module build are read from the repository and not reported:
+they are the project's own code, and appear on the route of what they pull in —
+`Required : via com.example:core`. The local repository is found where Maven
+looks for it: `-Dmaven.repo.local` in `MAVEN_OPTS`, then `<localRepository>` in
+`~/.m2/settings.xml`, then `~/.m2/repository`. Where a POM is not there, the
+artifact is still reported at the version its declarer asked for, and the scan
+says how many POMs it could not find. Profiles activated by the JDK, the
+operating system or a file depend on the build machine and are not applied.
+
+**Java — Gradle.** `gradle.lockfile`, written by Gradle's dependency locking,
+holds every module at its locked version. The edges come from the POMs in
+Gradle's cache (`$GRADLE_USER_HOME/caches/modules-2`), and the direct set from
+the coordinates written as string literals in `build.gradle` or
+`build.gradle.kts`. A Gradle build without dependency locking is not covered:
+without a lockfile, what Gradle resolves depends on running Gradle.
+
+Not yet parsed, so a project relying on one of these is **not** covered by the
+ecosystem's row above: `pnpm-lock.yaml`, Gradle builds without dependency
+locking, and the .NET ecosystem entirely.
 
 ### What the SCA Engine Reports
 
@@ -117,10 +312,19 @@ consumed by Grype, Trivy, and Dependency-Track:
 drogonsec scan . --format cyclonedx --output sbom.json
 ```
 
-Each dependency becomes a CycloneDX component with a Package URL (purl). The v1
-SBOM is a flat component list; the transitive dependency graph and SPDX output
-are planned for a later release. See [Usage → Output Formats](usage.md#output-formats)
-for details.
+Each dependency becomes a CycloneDX component with a Package URL (purl), and the
+`dependencies` section records which component pulled in which, with the root
+component depending on what the project declares.
+
+The graph carries **every** edge, not one route per component. A package
+required by three others is recorded three times over, because the question an
+SBOM consumer asks — "what would I have to change to be rid of this" — has as
+many answers as there are routes. That is a different thing from the
+`dependency_path` in a finding, which deliberately shows only the shortest.
+
+A component read from a manifest alone contributes no edges, because a manifest
+records none. SPDX output is planned for a later release. See
+[Usage → Output Formats](usage.md#output-formats) for details.
 
 ---
 

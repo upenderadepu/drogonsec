@@ -116,6 +116,29 @@ drogonsec scan . --format cyclonedx --output sbom.json
 > `--output`, so the scan's progress output stays on the terminal and the file
 > receives only the clean document.
 
+### Stable finding identity
+
+Every finding carries a `fingerprint`, in the JSON output and as
+`partialFingerprints` in SARIF:
+
+```json
+"partialFingerprints": { "drogonsec/v1": "ea78b80742eb5df3" }
+```
+
+It is built from **what the finding is, never from where it sits** — the rule,
+the repository-relative path, and the matched content, with whitespace
+normalised. So it survives an edit above the finding, a re-indent, and being
+scanned from a different checkout directory, and it changes when the finding
+itself does. This is what lets GitHub code scanning tell a still-open alert from
+a new one, and what an editor needs to show "new since the last scan".
+
+Where one rule matches identical text twice in a file the inputs cannot separate
+the two, so an occurrence number is appended: `ea78b80742eb5df3-2`.
+
+The `drogonsec/` key carries the scheme version. If the inputs ever change, the
+version changes with them, so a consumer can tell a re-identified finding from a
+genuinely new one instead of seeing every alert reopen at once.
+
 ### CycloneDX SBOM
 
 The `cyclonedx` format exports a [CycloneDX](https://cyclonedx.org) 1.5 JSON
@@ -124,7 +147,7 @@ dependency becomes a component with a Package URL (purl), so the output is
 directly consumable by Grype, Trivy, and Dependency-Track.
 
 Supported ecosystems and their purl types: npm, pypi, golang, maven, gem
-(rubygems), composer (packagist), pub.
+(rubygems), composer (packagist), cargo, pub.
 
 ```bash
 drogonsec scan . --format cyclonedx --output sbom.json
@@ -140,20 +163,38 @@ Example output (truncated):
   "version": 1,
   "metadata": {
     "timestamp": "2026-06-23T12:00:00Z",
-    "tools": { "components": [ { "type": "application", "name": "DrogonSec Security Scanner", "version": "0.1.0" } ] },
+    "tools": { "components": [ { "type": "application", "name": "DrogonSec Security Scanner", "version": "0.4.0" } ] },
     "component": { "type": "application", "name": "myproject" }
   },
   "components": [
     { "type": "library", "bom-ref": "pkg:npm/lodash@4.17.15", "name": "lodash", "version": "4.17.15", "purl": "pkg:npm/lodash@4.17.15" }
+  ],
+  "dependencies": [
+    { "ref": "root:myproject", "dependsOn": [ "pkg:npm/lodash@4.17.15" ] },
+    { "ref": "pkg:npm/lodash@4.17.15", "dependsOn": [] }
   ]
 }
 ```
 
-> **Scope:** the SBOM is a flat component inventory. The SCA engine resolves
-> manifests rather than full lockfiles, so the transitive dependency graph is
-> not yet expressed. Transitive resolution and SPDX output are planned for a
-> later release. The SBOM is derived from the SCA engine, so do not combine it
-> with `--no-sca`.
+The `dependencies` section records which component pulled in which, with the
+root component depending on what the project declares. A leaf appears with an
+empty `dependsOn` rather than being left out: in CycloneDX that asserts it has
+no dependencies, while omitting the entry asserts nothing.
+
+It carries **every** edge, not one route per component, so a consumer can work
+out for itself all the ways a vulnerable package is reachable. That is
+deliberately more than the `dependency_path` on a finding, which shows only the
+shortest route — the hop a developer can actually change.
+
+> **Scope:** the inventory covers the full transitive set for every supported
+> ecosystem — every package that will be installed, not only the declared ones.
+> Edges come from the lockfile or installed tree for npm, Python, PHP and Rust,
+> and from the package manager's cache for Go, Dart and Java (the module cache,
+> the pub cache, the Maven local repository or Gradle's cache). Where no
+> lockfile, installed tree or cache is available, an ecosystem read from its
+> manifest alone contributes its components without edges, because a manifest
+> records none. SPDX output is planned for a later release. The SBOM is
+> derived from the SCA engine, so do not combine it with `--no-sca`.
 
 ---
 
@@ -288,7 +329,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version: '1.26.6'
 
       - name: Install Drogonsec
         run: |
@@ -387,32 +428,78 @@ With `fail_on.critical: true`, Drogonsec exits with a non-zero code when critica
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.4.0",
+  "scan_time": "2026-08-14T09:41:02Z",
+  "duration": "1.204s",
   "target": "./myproject",
   "stats": {
-    "total_findings": 3,
+    "total_findings": 2,
     "critical": 1,
-    "high": 2,
+    "high": 1,
     "medium": 0,
-    "low": 0
+    "low": 0,
+    "info": 0,
+    "sast_count": 1,
+    "sca_count": 0,
+    "leaks_count": 1
   },
   "sast_findings": [
     {
-      "id": "PY-001",
+      "id": "PY-001-users.py-42",
+      "type": "SAST",
+      "language": "Python",
       "severity": "HIGH",
       "title": "SQL Injection via string formatting",
+      "description": "Direct string interpolation in SQL queries allows SQL Injection attacks. Attackers can manipulate queries to access or modify unauthorized data.",
       "file": "src/users.py",
       "line": 42,
-      "owasp": "A05:2025",
+      "column": 5,
+      "code": "def get_user(user_id):\n    cursor.execute(\"SELECT * FROM users WHERE id = %s\" % user_id)\n",
+      "rule_id": "PY-001",
+      "owasp": "A05:2025 - Injection",
       "cwe": "CWE-89",
       "cvss": 9.8,
-      "fix": "Use parameterized queries"
+      "references": [
+        "https://owasp.org/Top10/2025/A05_2025-Injection/",
+        "https://cwe.mitre.org/data/definitions/89.html"
+      ],
+      "remediation": "Use parameterized queries or prepared statements. Example: cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))",
+      "false_positive": false
     }
   ],
-  "leak_findings": [],
-  "sca_findings": []
+  "sca_findings": [],
+  "leak_findings": [
+    {
+      "type": "AWS Access Key ID",
+      "file": "src/config.py",
+      "line": 1,
+      "column": 12,
+      "match": "AKI*****************",
+      "rule_id": "LEAK-001",
+      "severity": "CRITICAL",
+      "description": "AWS Access Key ID detected. This grants programmatic access to AWS services."
+    }
+  ]
 }
 ```
+
+Notes for anyone parsing this output:
+
+- `id` is unique per finding (`<rule>-<file>-<line>`); the rule itself is `rule_id`.
+  Group and suppress on `rule_id`, not on `id`.
+- `column` is 1-based and counted in **characters**, not bytes.
+- `match` on a leak finding is always redacted — the raw secret is never written
+  to any report.
+- `ai_remediation` appears on a finding only when `--enable-ai` produced one, and
+  `dependencies` appears at the top level only when the SCA engine ran.
+- On an SCA finding, `direct` says whether the project declares the package
+  itself, and `dependency_path` is the chain that introduced it otherwise
+  (`["express", "qs"]` means express requires qs which requires this package).
+  A transitive finding with an empty path is one whose route could not be
+  established — usually an ecosystem scanned without its lockfile, or, for Go,
+  Dart and Java, on a machine whose package cache does not hold the
+  dependencies' manifests.
+- Findings arrive ordered by severity, CRITICAL first.
 
 ---
 

@@ -388,6 +388,11 @@ func (r *TextReporter) Write(result *analyzer.ScanResult, w io.Writer) error {
 			)
 			fmt.Fprintf(w, "  CVE      : %s  CVSS: %.1f\n", f.CVE, f.CVSS)
 			fmt.Fprintf(w, "  Manifest : %s\n", f.ManifestFile)
+			// Whether the project asked for this package decides what can be
+			// done about it. A direct dependency is a version bump; a
+			// transitive one usually is not, and the route names the package
+			// that has to move instead.
+			fmt.Fprintf(w, "  Required : %s\n", dependencyOrigin(f))
 			fmt.Fprintf(w, "  Fixed in : %s\n", green(f.FixedVersion))
 			fmt.Fprintf(w, "  Desc     : %s\n", f.Description)
 			fmt.Fprintf(w, "  Advisory : %s\n", f.Advisory)
@@ -395,6 +400,24 @@ func (r *TextReporter) Write(result *analyzer.ScanResult, w io.Writer) error {
 	}
 
 	return nil
+}
+
+// dependencyOrigin describes how a vulnerable package came to be installed.
+//
+// "directly" means the project declares it and the fix is its own version.
+// Otherwise the chain names what pulled it in, innermost last, because the
+// package to upgrade is somewhere along that chain rather than the one the
+// advisory is written about. An empty chain on a transitive package means the
+// route could not be established — the manifest was read without its lockfile,
+// or the lockfile keeps an entry nothing currently reaches.
+func dependencyOrigin(f analyzer.SCAFinding) string {
+	if f.Direct {
+		return "directly by this project"
+	}
+	if len(f.DependencyPath) == 0 {
+		return "indirectly (route unknown)"
+	}
+	return "via " + strings.Join(f.DependencyPath, " → ")
 }
 
 // ============= JSON REPORTER =============
@@ -460,6 +483,7 @@ type sarifRule struct {
 	Name             string                 `json:"name"`
 	ShortDescription sarifMessage           `json:"shortDescription"`
 	FullDescription  sarifMessage           `json:"fullDescription"`
+	HelpURI          string                 `json:"helpUri,omitempty"`
 	Properties       map[string]interface{} `json:"properties"`
 }
 
@@ -468,6 +492,23 @@ type sarifResult struct {
 	Level     string          `json:"level"`
 	Message   sarifMessage    `json:"message"`
 	Locations []sarifLocation `json:"locations"`
+
+	// PartialFingerprints is how a SARIF consumer tracks one finding across
+	// runs. GitHub code scanning uses it to decide whether an alert is new,
+	// still open or fixed; without it, it falls back to matching on location,
+	// so inserting a line above a finding closes the old alert and opens an
+	// identical one.
+	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
+}
+
+// sarifFingerprints wraps a fingerprint in the map SARIF expects. The key names
+// the scheme that produced the value, which is what lets a consumer keep
+// working when a tool later adds a second one.
+func sarifFingerprints(fingerprint string) map[string]string {
+	if fingerprint == "" {
+		return nil
+	}
+	return map[string]string{"drogonsec/" + analyzer.FingerprintVersion: fingerprint}
 }
 
 type sarifMessage struct {
@@ -528,9 +569,10 @@ func (r *SARIFReporter) Write(result *analyzer.ScanResult, w io.Writer) error {
 		}
 
 		results = append(results, sarifResult{
-			RuleID:  f.RuleID,
-			Level:   sarifLevel(f.Severity),
-			Message: sarifMessage{Text: fmt.Sprintf("%s - %s", f.Title, f.Remediation)},
+			RuleID:              f.RuleID,
+			Level:               sarifLevel(f.Severity),
+			Message:             sarifMessage{Text: fmt.Sprintf("%s - %s", f.Title, f.Remediation)},
+			PartialFingerprints: sarifFingerprints(f.Fingerprint),
 			Locations: []sarifLocation{{
 				PhysicalLocation: sarifPhysicalLocation{
 					ArtifactLocation: sarifArtifactLocation{URI: sarifRelPath(result.TargetPath, f.File)},
@@ -557,13 +599,59 @@ func (r *SARIFReporter) Write(result *analyzer.ScanResult, w io.Writer) error {
 		}
 
 		results = append(results, sarifResult{
-			RuleID:  ruleID,
-			Level:   sarifLevel(f.Severity),
-			Message: sarifMessage{Text: fmt.Sprintf("Secret detected: %s", f.Type)},
+			RuleID:              ruleID,
+			Level:               sarifLevel(f.Severity),
+			Message:             sarifMessage{Text: fmt.Sprintf("Secret detected: %s", f.Type)},
+			PartialFingerprints: sarifFingerprints(f.Fingerprint),
 			Locations: []sarifLocation{{
 				PhysicalLocation: sarifPhysicalLocation{
 					ArtifactLocation: sarifArtifactLocation{URI: sarifRelPath(result.TargetPath, f.File)},
-					Region:           sarifRegion{StartLine: sarifStartLine(f.Line)},
+					Region:           sarifRegion{StartLine: sarifStartLine(f.Line), StartColumn: sarifStartColumn(f.Column)},
+				},
+			}},
+		})
+	}
+
+	// Add SCA findings. SARIF is what reaches GitHub Code Scanning, so leaving
+	// the supply-chain engine out of it hides those vulnerabilities from the
+	// Security tab even though every other reporter shows them.
+	for _, f := range result.SCAFindings {
+		// The advisory identifier is the rule: one CVE is one issue, however
+		// many manifests happen to pull the affected package in.
+		ruleID := f.CVE
+		if !ruleSet[ruleID] {
+			rules = append(rules, sarifRule{
+				ID:               ruleID,
+				Name:             strings.ReplaceAll(ruleID, " ", ""),
+				ShortDescription: sarifMessage{Text: fmt.Sprintf("%s in %s", ruleID, f.PackageName)},
+				FullDescription:  sarifMessage{Text: f.Description},
+				HelpURI:          safeURL(f.Advisory),
+				Properties: map[string]interface{}{
+					"severity":  string(f.Severity),
+					"owasp":     string(f.OWASP),
+					"cvss":      f.CVSS,
+					"ecosystem": f.Ecosystem,
+				},
+			})
+			ruleSet[ruleID] = true
+		}
+
+		message := fmt.Sprintf("%s %s is affected by %s", f.PackageName, f.PackageVersion, ruleID)
+		if f.FixedVersion != "" {
+			message += fmt.Sprintf(" — upgrade to %s or later", f.FixedVersion)
+		}
+
+		results = append(results, sarifResult{
+			RuleID:              ruleID,
+			Level:               sarifLevel(f.Severity),
+			Message:             sarifMessage{Text: message},
+			PartialFingerprints: sarifFingerprints(f.Fingerprint),
+			Locations: []sarifLocation{{
+				PhysicalLocation: sarifPhysicalLocation{
+					// The manifest that declares the dependency is the closest
+					// thing to a location; it has no line of its own.
+					ArtifactLocation: sarifArtifactLocation{URI: sarifRelPath(result.TargetPath, f.ManifestFile)},
+					Region:           sarifRegion{StartLine: sarifStartLine(0)},
 				},
 			}},
 		})

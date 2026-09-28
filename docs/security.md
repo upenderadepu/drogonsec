@@ -114,7 +114,7 @@ When `--output <file>` is used for `text`, `json`, `sarif`, `html`, or `cycloned
 
 ## Manifest Size Limits (SCA)
 
-The SCA engine parses `package.json`, `composer.json`, `pubspec.yaml`, `Gemfile.lock`, `requirements.txt`, `go.mod`, and `pom.xml`. JSON/YAML parsers load the full file before validating structure, so DrogonSec enforces a `10 MiB` size cap per manifest before parsing. Custom YAML rule files (loaded via `--rules-dir`) are capped at `5 MiB`. This prevents a malicious or accidentally oversized manifest from OOM-killing the scanner in CI.
+The SCA engine parses `package-lock.json`, `yarn.lock`, `package.json`, `composer.lock`, `vendor/composer/installed.json`, `composer.json`, `Cargo.lock`, `Cargo.toml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `Pipfile`, `pyproject.toml`, `pubspec.lock`, `pubspec.yaml`, `Gemfile.lock`, `requirements.txt`, `go.mod`, `pom.xml` and `gradle.lockfile`, plus the per-dependency manifests those point to in a package manager's cache — `go.mod` files in the Go module cache, `pubspec.yaml` files in the pub cache, POMs in the Maven local repository or Gradle's cache. The JSON, YAML and TOML parsers load the full file before validating structure, so DrogonSec enforces a `10 MiB` size cap per manifest before parsing. A lockfile is normally the largest of these and a real one can reach a few megabytes, which the cap leaves ample room for. Custom YAML rule files (loaded via `--rules-dir`) are capped at `5 MiB`. This prevents a malicious or accidentally oversized manifest from OOM-killing the scanner in CI.
 
 OSV API responses are additionally capped at `32 MiB` via `io.LimitReader` so a compromised or misbehaving OSV proxy cannot exhaust scanner memory by streaming gigabytes of data.
 
@@ -122,7 +122,9 @@ OSV API responses are additionally capped at `32 MiB` via `io.LimitReader` so a 
 
 ## `.gitignore` Awareness (Leaks)
 
-When `.gitignore` at the repo root matches a file, any secret finding on that file is **downgraded to INFO severity** with a marker in the description. The finding is kept visible because a historical accidental commit remains a real risk (check with `--git-history`), but it no longer generates HIGH/CRITICAL noise for files the developer explicitly excluded from version control. See [Issue #17](https://github.com/filipi86/drogonsec/issues/17).
+When `.gitignore` at the repo root matches a file, any secret finding on that file is **downgraded to LOW severity** with a marker in the description. The finding is kept visible because a historical accidental commit remains a real risk (check with `--git-history`), but it no longer generates HIGH/CRITICAL noise for files the developer explicitly excluded from version control. See [Issue #17](https://github.com/filipi86/drogonsec/issues/17).
+
+The demotion stops at LOW rather than INFO precisely so the finding stays visible: `--severity` defaults to `LOW`, and leak findings are held to that floor like every other engine, so an INFO finding would be dropped from the default scan instead of surfaced quietly.
 
 ---
 

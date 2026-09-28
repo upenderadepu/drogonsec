@@ -4,32 +4,42 @@ on:
   issue_comment:
     types: [created]
   pull_request_target:
-    types: [opened, closed, synchronize]
+    # "reopened" lets maintainers force a fresh check (close/reopen) when a
+    # stale failed run cannot be re-run (reruns reuse the old workflow snapshot).
+    types: [opened, closed, synchronize, reopened]
 
 permissions:
   contents: write        # write CLA signatures file
   pull-requests: write   # comment on PRs
   statuses: write        # set commit status check
+  actions: write         # re-run the failed CLA workflow after a "recheck" comment
 
 jobs:
   cla-check:
     name: CLA Check
     runs-on: ubuntu-latest
-    # Skip when the PR author is the repo owner or an automated bot.
-    # The CLA Assistant action otherwise inspects every committer (including
-    # Co-Authored-By trailers), and any non-allowlisted co-author triggers a
-    # write to the signatures file on main — which is branch-protected and
-    # rejects direct pushes, breaking the check for the owner's own PRs.
-    if: github.actor != 'dependabot[bot]' && github.actor != 'filipi86'
+    # Skip PRs authored by bots and the repo owner (owner pushes directly to
+    # main and is covered by the CLA as maintainer). Keyed on the PR author,
+    # NOT github.actor: for pull_request_target the actor is whoever triggered
+    # the event, so a maintainer reopening a contributor PR must not skip the
+    # check. For comments, run only on signature/recheck comments.
+    if: |
+      (github.event_name == 'issue_comment' && (contains(github.event.comment.body, 'recheck') || contains(github.event.comment.body, 'I have read the CLA Document'))) ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.user.login != 'filipi86' && github.event.pull_request.user.login != 'dependabot[bot]')
     steps:
       - name: CLA Assistant
-        uses: contributor-assistant/github-action@v2.6.1
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           path-to-signatures: ".github/cla-signatures.json"
           path-to-document: "https://github.com/filipi86/drogonsec/blob/main/CLA.md"
-          branch: main
+          # Signatures are stored on a DEDICATED, UNPROTECTED branch. The bot
+          # commits the signatures file with GITHUB_TOKEN, which cannot push to
+          # main/staging/development (those are covered by the main-protection
+          # ruleset, admin-bypass only). Writing to main here previously made the
+          # check fail with "Repository rule violations found" even after signing.
+          branch: cla-signatures
           allowlist: filipi86,bot*,*[bot]
           custom-notsigned-prcomment: |
             Thank you for your contribution to **DrogonSec**!
@@ -45,7 +55,5 @@ jobs:
             ```
 
             This is a one-time action — once signed, all future PRs from your account are automatically approved.
-          custom-signed-prcomment: |
-            CLA signed. Thank you for contributing to DrogonSec!
           custom-allsigned-prcomment: |
             All contributors have signed the CLA. This check has passed.
